@@ -19,6 +19,9 @@ import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
+const GAME_TITLE = 'Comet Circuit';
+const ENTRY_VERSION = '1.0.0';
+
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
@@ -39,10 +42,13 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 try {
+  const dossierBytes = buildDossier(out, caps);
+  if (dossierBytes.length === 0) throw new DossierError('empty dossier');
   writeFileSync(
     join(out, 'dossier.json'),
-    buildDossier(out, caps),
+    dossierBytes,
   );
+  console.log(`${GAME_TITLE} v${ENTRY_VERSION}: wrote ${join(out, 'dossier.json')} (${dossierBytes.length} bytes)`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The

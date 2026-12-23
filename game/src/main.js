@@ -1,134 +1,182 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { stageShot } from './shots.js';
+/**
+ * Entry point for Comet Circuit: wires ?scene= dev-hooks (window.__shotReady = true),
+ * fixed-timestep 1/60s simulation loop, screen transitions, audio events, and auto-pause.
+ */
+import { MAX_FRAME_DT, SIM_STEP } from './constants.js';
+import {
+  ACTION_CONFIRM,
+  ACTION_MUTE,
+  ACTION_PAUSE,
+  ACTION_RESTART,
+  ACTION_USE_ITEM,
+  createInputController,
+} from './input.js';
+import { createAudioSynth } from './audio.js';
+import {
+  createRaceState,
+  PHASE_FINISH,
+  PHASE_GRID,
+  PHASE_PAUSED,
+  PHASE_RACE,
+  PHASE_TITLE,
+  resetRace,
+  stepRace,
+} from './race.js';
+import { createGameRenderer } from './renderer.js';
+import { parseSceneParams, stageDeterministicScene } from './scenarios.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
+export function bootCometCircuit() {
+  const canvas = document.getElementById('game');
+  const statusEl = document.getElementById('status');
+  const renderer = createGameRenderer(canvas);
+  const sceneParams = parseSceneParams(window.location.search);
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+  if (sceneParams.scene) {
+    const state = createRaceState(sceneParams.seed);
+    stageDeterministicScene(state, sceneParams);
+    let painted = 0;
+    const paintScene = () => {
+      renderer.draw(state, { muted: true });
+      painted += 1;
+      if (painted < 2) {
+        requestAnimationFrame(paintScene);
+      } else {
+        window.__shotReady = true;
+      }
+    };
+    requestAnimationFrame(paintScene);
+    return;
   }
-}
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
+  const initialSeed =
+    sceneParams.seed ?? Math.floor(Math.random() * 4294967296);
+  const state = createRaceState(initialSeed);
+  const audio = createAudioSynth();
+  const input = createInputController(canvas, renderer, () => audio.unlock());
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
+  const announce = (msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
   let accumulator = 0;
-  let last = performance.now();
+  let lastNow = performance.now();
+  let lastControls = { throttle: 0, brake: 0, steer: 0, drift: false, useItem: false };
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+  function handleActions(controls) {
+    const acts = input.takeActions();
+    if (acts & ACTION_MUTE) {
+      const muted = audio.toggleMute();
+      announce(muted ? 'Audio muted.' : 'Audio enabled.');
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+    if (state.phase === PHASE_TITLE) {
+      if (acts & ACTION_CONFIRM) {
+        resetRace(state, initialSeed, PHASE_GRID);
+        accumulator = 0;
+        announce('Countdown started.');
+      }
       return;
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+
+    if (state.phase === PHASE_GRID || state.phase === PHASE_RACE) {
+      if (acts & ACTION_PAUSE) {
+        state.prevPhase = state.phase;
+        state.phase = PHASE_PAUSED;
+        announce('Paused.');
+        return;
+      }
+      if (acts & ACTION_RESTART) {
+        resetRace(state, initialSeed, PHASE_GRID);
+        accumulator = 0;
+        announce('Restarted race.');
+        return;
+      }
+      if (state.phase === PHASE_RACE && (acts & ACTION_USE_ITEM)) {
+        controls.useItem = true;
+      }
+      return;
+    }
+
+    if (state.phase === PHASE_PAUSED) {
+      if (acts & (ACTION_PAUSE | ACTION_CONFIRM)) {
+        state.phase = state.prevPhase || PHASE_RACE;
+        lastNow = performance.now();
+        announce('Resumed.');
+      } else if (acts & ACTION_RESTART) {
+        resetRace(state, initialSeed, PHASE_GRID);
+        accumulator = 0;
+        announce('Restarted race.');
+      }
+      return;
+    }
+
+    if (state.phase === PHASE_FINISH) {
+      if (acts & (ACTION_CONFIRM | ACTION_RESTART)) {
+        resetRace(state, initialSeed, PHASE_GRID);
+        accumulator = 0;
+        announce('Starting new race.');
+      }
+    }
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+    const frameDt = Math.min(MAX_FRAME_DT, Math.max(0, (now - lastNow) / 1000));
+    lastNow = now;
+    accumulator += frameDt;
+
+    const controls = input.readDrivingControls();
+    handleActions(controls);
+    lastControls = controls;
+
+    if (state.phase !== PHASE_PAUSED) {
+      while (accumulator >= SIM_STEP) {
+        const events = stepRace(state, controls, SIM_STEP);
+        controls.useItem = false;
+        for (let i = 0; i < events.length; i += 1) {
+          const ev = events[i];
+          audio.playEvent(ev);
+          if (ev.type === 'lap') {
+            announce(`Lap ${ev.kart.lap} of 3.`);
+          } else if (ev.type === 'finalLap') {
+            announce('Final lap!');
+          } else if (ev.type === 'finish' && ev.kart.isPlayer) {
+            announce(
+              ev.kart.finishRank === 1
+                ? 'Finished 1st place! Victory!'
+                : `Finished position ${ev.kart.finishRank}.`,
+            );
+          }
+        }
+        accumulator -= SIM_STEP;
       }
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+
+    const p = state.karts[0];
+    audio.updateEngine(
+      p.speed,
+      p.boostTimer > 0,
+      p.driftDir !== 0,
+      state.phase === PHASE_RACE,
+    );
+    renderer.draw(state, {
+      muted: audio.isMuted(),
+      playerSteer: lastControls.steer,
+    });
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
+    if (document.hidden && state.phase === PHASE_RACE) {
+      state.prevPhase = PHASE_RACE;
+      state.phase = PHASE_PAUSED;
       announce('Paused.');
     }
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('Comet Circuit. Press Enter to race.');
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+bootCometCircuit();
